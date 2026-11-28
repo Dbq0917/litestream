@@ -19,6 +19,12 @@
 #      # url: s3://my-neon-bucket.br-example-123456.storage.c-6.us-east-2.aws.neon.tech/db.sqlite
 #      # Disable Accept-Encoding signing for proxies that rewrite the header (default: true)
 #      # sign-accept-encoding: false
+#      # Distributed lease (S3 only): only one node replicates to the
+#      # destination at a time; a standby takes over after the lease expires.
+#      # lease:
+#      #   enabled: true                  # default: false
+#      #   ttl: 30s                       # Lease duration (default: 30s)
+#      #   renew-interval: 10s            # Renewal cadence (default: 1/3 of ttl)
 #      type: nats                         # NATS JetStream replication
 #      url: nats://nats.example.com:4222
 #      bucket: litestream-backups

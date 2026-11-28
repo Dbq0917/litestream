@@ -1413,6 +1413,20 @@ type ReplicaConfig struct {
 	Name string `yaml:"name"` // Deprecated
 	Path string `yaml:"path"`
 	URL  string `yaml:"url"`
+
+	// Lease configuration for distributed lease coordination.
+	// Currently only supported for S3 replicas.
+	Lease *LeaseConfig `yaml:"lease"`
+}
+
+// LeaseConfig represents the configuration for lease-based replication
+// coordination. When enabled, the replica acquires a distributed lease
+// before replicating so that only one node writes to the destination at a
+// time. Disabled by default.
+type LeaseConfig struct {
+	Enabled       *bool          `yaml:"enabled"`
+	TTL           *time.Duration `yaml:"ttl"`
+	RenewInterval *time.Duration `yaml:"renew-interval"`
 }
 
 // NewReplicaFromConfig instantiates a replica for a DB based on a config.
@@ -1450,8 +1464,22 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 			return nil, err
 		}
 	case "s3":
-		if r.Client, err = NewS3ReplicaClientFromConfig(c, r); err != nil {
+		var client *s3.ReplicaClient
+		if client, err = NewS3ReplicaClientFromConfig(c, r); err != nil {
 			return nil, err
+		}
+		r.Client = client
+
+		// Wire up distributed lease coordination if enabled.
+		if c.Lease != nil && c.Lease.Enabled != nil && *c.Lease.Enabled {
+			leaser := client.Leaser()
+			if v := c.Lease.TTL; v != nil {
+				leaser.TTL = *v
+			}
+			r.Leaser = leaser
+			if v := c.Lease.RenewInterval; v != nil {
+				r.LeaseRenewInterval = *v
+			}
 		}
 	case "gs":
 		if r.Client, err = newGSReplicaClientFromConfig(c, r); err != nil {

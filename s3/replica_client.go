@@ -379,6 +379,22 @@ func (c *ReplicaClient) Type() string {
 	return ReplicaClientType
 }
 
+// Leaser returns a lease manager scoped to this client's bucket and path.
+// The leaser shares the client's underlying S3 connection, initializing it
+// lazily on first use.
+func (c *ReplicaClient) Leaser() *Leaser {
+	l := NewLeaser()
+	l.Bucket = c.Bucket
+	l.Path = c.Path
+	l.ClientFunc = func(ctx context.Context) (S3API, error) {
+		if err := c.Init(ctx); err != nil {
+			return nil, err
+		}
+		return c.s3, nil
+	}
+	return l
+}
+
 // Init initializes the connection to S3. No-op if already initialized.
 func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	c.mu.Lock()

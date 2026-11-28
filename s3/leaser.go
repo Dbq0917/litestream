@@ -30,6 +30,7 @@ var (
 	ErrLeaseRequired        = errors.New("lease required")
 	ErrLeaseETagRequired    = errors.New("lease etag required")
 	ErrLeaseAlreadyReleased = errors.New("lease already released")
+	ErrLeaseClientNotSet    = errors.New("lease client not configured")
 )
 
 // S3API is the interface for S3 operations needed by Leaser.
@@ -47,6 +48,11 @@ type Leaser struct {
 	Path   string
 	TTL    time.Duration
 	Owner  string
+
+	// ClientFunc lazily resolves the S3 client on first use when no client
+	// has been set directly. Allows the leaser to share a lazily-initialized
+	// connection with a ReplicaClient.
+	ClientFunc func(ctx context.Context) (S3API, error)
 }
 
 func NewLeaser() *Leaser {
@@ -78,6 +84,18 @@ func (l *Leaser) SetClient(client S3API) {
 
 func (l *Leaser) Type() string {
 	return LeaserType
+}
+
+// client returns the configured S3 client, resolving it via ClientFunc if
+// one is provided and no client has been set directly.
+func (l *Leaser) client(ctx context.Context) (S3API, error) {
+	if l.s3 != nil {
+		return l.s3, nil
+	}
+	if l.ClientFunc == nil {
+		return nil, ErrLeaseClientNotSet
+	}
+	return l.ClientFunc(ctx)
 }
 
 func (l *Leaser) lockKey() string {
@@ -176,8 +194,13 @@ func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) erro
 		return ErrLeaseETagRequired
 	}
 
+	client, err := l.client(ctx)
+	if err != nil {
+		return err
+	}
+
 	key := l.lockKey()
-	_, err := l.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket:  aws.String(l.Bucket),
 		Key:     aws.String(key),
 		IfMatch: aws.String(lease.ETag),
@@ -200,9 +223,14 @@ func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) erro
 }
 
 func (l *Leaser) readLease(ctx context.Context) (*litestream.Lease, string, error) {
+	client, err := l.client(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+
 	key := l.lockKey()
 
-	out, err := l.s3.GetObject(ctx, &s3.GetObjectInput{
+	out, err := client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(l.Bucket),
 		Key:    aws.String(key),
 	})
@@ -229,6 +257,11 @@ func (l *Leaser) readLease(ctx context.Context) (*litestream.Lease, string, erro
 }
 
 func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag string) (string, error) {
+	client, err := l.client(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	key := l.lockKey()
 
 	data, err := json.Marshal(lease)
@@ -249,7 +282,7 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 		input.IfMatch = aws.String(etag)
 	}
 
-	out, err := l.s3.PutObject(ctx, input)
+	out, err := client.PutObject(ctx, input)
 	if err != nil {
 		if isPreconditionFailed(err) {
 			return "", &litestream.LeaseExistsError{}

@@ -28,6 +28,22 @@ const (
 	DefaultMaxSyncLTXFiles = 256
 )
 
+// Default lease settings.
+const (
+	// DefaultLeaseAcquireRetryInterval is the initial wait between lease
+	// acquisition attempts. Doubles on each retry up to the max.
+	DefaultLeaseAcquireRetryInterval = 1 * time.Second
+
+	// MaxLeaseAcquireRetryInterval caps the lease acquisition backoff.
+	MaxLeaseAcquireRetryInterval = 30 * time.Second
+
+	// MinLeaseRenewInterval is the lower bound for the computed renewal interval.
+	MinLeaseRenewInterval = 1 * time.Second
+
+	// LeaseReleaseTimeout bounds the best-effort lease release on shutdown.
+	LeaseReleaseTimeout = 10 * time.Second
+)
+
 var errReplicaWaitForData = errors.New("no position, waiting for data")
 
 // Replica connects a database to a replication destination via a ReplicaClient.
@@ -44,6 +60,10 @@ type Replica struct {
 
 	muf sync.Mutex
 	f   *os.File // long-running file descriptor to avoid non-OFD lock issues
+
+	leaseMu     sync.Mutex
+	lease       *Lease      // currently held lease, nil when not held
+	leaseActive atomic.Bool // true while the monitor manages the lease lifecycle
 
 	wg     sync.WaitGroup
 	cancel func()
@@ -67,6 +87,18 @@ type Replica struct {
 	// the position file and removing local LTX files, forcing a fresh sync.
 	// Disabled by default to prevent silent data loss scenarios.
 	AutoRecoverEnabled bool
+
+	// If set, the replica acquires a distributed lease before replicating
+	// and renews it periodically. Replication stops as soon as the lease is
+	// lost, and no uploads occur past the lease expiry. On transient renewal
+	// errors the replica keeps syncing until the lease expires, then stops
+	// and attempts to re-acquire. Nil disables leasing.
+	Leaser Leaser
+
+	// Time between lease renewals. Renewing well before expiry shrinks the
+	// window where a failed renewal could let the lease lapse while this
+	// replica is still writing. Defaults to one third of the lease TTL.
+	LeaseRenewInterval time.Duration
 }
 
 func NewReplica(db *DB) *Replica {
@@ -181,6 +213,11 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		return result, context.Cause(ctx)
 	}
 
+	// Verify the lease is still held before uploading anything.
+	if err := r.checkLease(); err != nil {
+		return result, err
+	}
+
 	// Calculate current replica position, if unknown.
 	if r.Pos().IsZero() {
 		pos, err := r.calcPos(ctx)
@@ -219,6 +256,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		}
 		if err := ctx.Err(); err != nil {
 			return result, context.Cause(ctx)
+		}
+		if err := r.checkLease(); err != nil {
+			return result, err
 		}
 		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
 			return result, err
@@ -388,9 +428,196 @@ func (r *Replica) deleteBeforeTXID(ctx context.Context, level int, txID ltx.TXID
 */
 
 // monitor runs in a separate goroutine and continuously replicates the DB.
+// If a leaser is configured, replication only proceeds while the lease is
+// held; the lease is re-acquired after loss and released on shutdown.
+func (r *Replica) monitor(ctx context.Context) {
+	if r.Leaser == nil {
+		r.monitorLoop(ctx)
+		return
+	}
+
+	r.leaseActive.Store(true)
+	defer r.leaseActive.Store(false)
+	defer r.setLease(nil)
+
+	for ctx.Err() == nil {
+		lease, err := r.acquireLease(ctx)
+		if err != nil {
+			return // context cancelled
+		}
+		r.setLease(lease)
+		r.Logger().Info("lease acquired",
+			"owner", lease.Owner,
+			"expires_at", lease.ExpiresAt)
+
+		// Another replica may have written while we waited for the lease,
+		// so reconcile the position against the remote on the next sync.
+		r.SetPos(ltx.Pos{})
+
+		lctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); r.renewLeaseLoop(lctx, cancel) }()
+
+		r.monitorLoop(lctx)
+
+		cancel()
+		<-done
+		r.releaseLease()
+	}
+}
+
+// acquireLease blocks until the lease is acquired or the context is
+// cancelled. Retries with exponential backoff while the lease is held by
+// another replica or the lease service is unreachable.
+func (r *Replica) acquireLease(ctx context.Context) (*Lease, error) {
+	backoff := DefaultLeaseAcquireRetryInterval
+	for {
+		lease, err := r.Leaser.AcquireLease(ctx)
+		if err == nil {
+			return lease, nil
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+
+		var existsErr *LeaseExistsError
+		if errors.As(err, &existsErr) {
+			r.Logger().Info("lease held by another replica, waiting to take over",
+				"owner", existsErr.Owner,
+				"expires_at", existsErr.ExpiresAt,
+				"retry_in", backoff)
+		} else {
+			r.Logger().Warn("lease acquisition failed, retrying",
+				"error", err,
+				"retry_in", backoff)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(backoff):
+		}
+
+		backoff *= 2
+		if backoff > MaxLeaseAcquireRetryInterval {
+			backoff = MaxLeaseAcquireRetryInterval
+		}
+	}
+}
+
+// renewLeaseLoop renews the held lease until the context is cancelled. It
+// cancels the context—stopping replication immediately—when the lease is
+// definitively lost or when a transient renewal failure persists past the
+// lease expiry.
+func (r *Replica) renewLeaseLoop(ctx context.Context, cancel context.CancelFunc) {
+	ticker := time.NewTicker(r.leaseRenewInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		lease := r.currentLease()
+		if lease == nil {
+			return
+		}
+
+		newLease, err := r.Leaser.RenewLease(ctx, lease)
+		if err != nil {
+			var existsErr *LeaseExistsError
+			if errors.Is(err, ErrLeaseNotHeld) || errors.As(err, &existsErr) {
+				r.Logger().Error("lease lost, stopping replication", "error", err)
+				cancel()
+				return
+			}
+			if lease.IsExpired() {
+				r.Logger().Error("lease renewal failed and lease expired, stopping replication", "error", err)
+				cancel()
+				return
+			}
+			// Transient failure: the lease is still valid, so keep syncing
+			// and retry on the next tick rather than dropping availability
+			// to a momentary lease service outage.
+			r.Logger().Warn("lease renewal failed, retrying",
+				"error", err,
+				"expires_at", lease.ExpiresAt)
+			continue
+		}
+		r.setLease(newLease)
+	}
+}
+
+// releaseLease best-effort releases the currently held lease. Failures are
+// non-fatal: an unreleased lease simply expires on its own.
+func (r *Replica) releaseLease() {
+	lease := r.currentLease()
+	if lease == nil {
+		return
+	}
+	defer r.setLease(nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), LeaseReleaseTimeout)
+	defer cancel()
+	if err := r.Leaser.ReleaseLease(ctx, lease); err != nil {
+		// Releasing an already-lost lease is expected during failover.
+		if errors.Is(err, ErrLeaseNotHeld) {
+			r.Logger().Debug("lease already released", "error", err)
+			return
+		}
+		r.Logger().Warn("failed to release lease", "error", err)
+	}
+}
+
+// checkLease verifies that replication currently holds a valid lease. It is
+// a no-op when no leaser is configured or the monitor is not managing the
+// lease lifecycle (e.g. synchronous Sync calls in tests or one-shot commands).
+func (r *Replica) checkLease() error {
+	if r.Leaser == nil || !r.leaseActive.Load() {
+		return nil
+	}
+	lease := r.currentLease()
+	if lease == nil {
+		return ErrLeaseNotHeld
+	}
+	if lease.IsExpired() {
+		return fmt.Errorf("%w: expired at %s", ErrLeaseNotHeld, lease.ExpiresAt.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// leaseRenewInterval returns the configured renewal interval or one third of
+// the current lease TTL, clamped to a minimum.
+func (r *Replica) leaseRenewInterval() time.Duration {
+	if r.LeaseRenewInterval > 0 {
+		return r.LeaseRenewInterval
+	}
+	if lease := r.currentLease(); lease != nil {
+		if interval := lease.TTL() / 3; interval > MinLeaseRenewInterval {
+			return interval
+		}
+	}
+	return MinLeaseRenewInterval
+}
+
+func (r *Replica) currentLease() *Lease {
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	return r.lease
+}
+
+func (r *Replica) setLease(lease *Lease) {
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	r.lease = lease
+}
+
+// monitorLoop continuously replicates the DB until the context is cancelled.
 // Implements exponential backoff on repeated sync errors to prevent log spam
 // and reduce load when persistent errors occur. See issue #927.
-func (r *Replica) monitor(ctx context.Context) {
+func (r *Replica) monitorLoop(ctx context.Context) {
 	ticker := time.NewTicker(r.SyncInterval)
 	defer ticker.Stop()
 
@@ -440,6 +667,12 @@ func (r *Replica) monitor(ctx context.Context) {
 		// Synchronize the shadow wal into the replication directory.
 		if err := r.sync(ctx, r.MaxSyncLTXFiles); err != nil {
 			if errors.Is(err, errReplicaWaitForData) {
+				continue
+			}
+
+			// Lease lost or expired; the renewal loop cancels the monitor
+			// context, so skip backoff handling and let it take effect.
+			if errors.Is(err, ErrLeaseNotHeld) {
 				continue
 			}
 

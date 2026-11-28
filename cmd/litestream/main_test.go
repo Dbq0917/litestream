@@ -782,6 +782,86 @@ dbs:
 	}
 }
 
+func TestNewS3ReplicaFromConfig_Lease(t *testing.T) {
+	t.Run("DisabledByDefault", func(t *testing.T) {
+		r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{URL: "s3://foo/bar"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Leaser != nil {
+			t.Fatal("expected no leaser when lease is not configured")
+		}
+	})
+
+	t.Run("Enabled", func(t *testing.T) {
+		enabled := true
+		ttl := 45 * time.Second
+		renewInterval := 10 * time.Second
+		r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{
+			URL: "s3://foo/bar",
+			Lease: &main.LeaseConfig{
+				Enabled:       &enabled,
+				TTL:           &ttl,
+				RenewInterval: &renewInterval,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaser, ok := r.Leaser.(*s3.Leaser)
+		if !ok {
+			t.Fatalf("expected *s3.Leaser, got %T", r.Leaser)
+		}
+		if got, want := leaser.Bucket, "foo"; got != want {
+			t.Fatalf("Bucket=%s, want %s", got, want)
+		}
+		if got, want := leaser.Path, "bar"; got != want {
+			t.Fatalf("Path=%s, want %s", got, want)
+		}
+		if got, want := leaser.TTL, ttl; got != want {
+			t.Fatalf("TTL=%v, want %v", got, want)
+		}
+		if got, want := r.LeaseRenewInterval, renewInterval; got != want {
+			t.Fatalf("LeaseRenewInterval=%v, want %v", got, want)
+		}
+	})
+
+	t.Run("EnabledWithDefaults", func(t *testing.T) {
+		enabled := true
+		r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{
+			URL:   "s3://foo/bar",
+			Lease: &main.LeaseConfig{Enabled: &enabled},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaser, ok := r.Leaser.(*s3.Leaser)
+		if !ok {
+			t.Fatalf("expected *s3.Leaser, got %T", r.Leaser)
+		}
+		if got, want := leaser.TTL, s3.DefaultLeaseTTL; got != want {
+			t.Fatalf("TTL=%v, want %v", got, want)
+		}
+		if got := r.LeaseRenewInterval; got != 0 {
+			t.Fatalf("LeaseRenewInterval=%v, want 0 (derived from TTL)", got)
+		}
+	})
+
+	t.Run("ExplicitlyDisabled", func(t *testing.T) {
+		enabled := false
+		r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{
+			URL:   "s3://foo/bar",
+			Lease: &main.LeaseConfig{Enabled: &enabled},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Leaser != nil {
+			t.Fatal("expected no leaser when lease is disabled")
+		}
+	})
+}
+
 func TestNewS3ReplicaFromConfig_SignAcceptEncodingInheritance(t *testing.T) {
 	config, err := main.ParseConfig(strings.NewReader(`
 sign-accept-encoding: false
